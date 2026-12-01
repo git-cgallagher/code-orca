@@ -15,7 +15,7 @@ ARG BASE_IMAGE=pinned-base
 
 # The base's multi-arch INDEX digest (linux/amd64 + linux/arm64), ansible-runtime 1.3.0: Debian 13 trixie,
 # Python 3.13, ansible-core 2.21.5. Bumping it can move any Python pin: rerun container/requirements/lock.sh.
-FROM ghcr.io/git-cgallagher/ansible-runtime:1.3.0@sha256:81a0a154784d4d72efedb2b1070c8ebf31aab28a85862ab48480e8554c6aec05 AS pinned-base
+FROM ghcr.io/git-cgallagher/ansible-runtime:1.4.0@sha256:c5b2d5ef031a2b86c5914f4f7ec12378f784b2de91e826d4fc831998334cfa7a AS pinned-base
 
 FROM ${BASE_IMAGE} AS base
 

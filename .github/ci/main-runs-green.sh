@@ -6,7 +6,9 @@
 # filtered to event=push on branch main: the tag run's own jobs share the commit SHA, so check-runs on the commit
 # would count them too.
 # Fails if either run is missing (not a main commit, or the run never started), still running, or not a success.
-# A cancelled image run is possible: GitHub cancels a PENDING run when a third main run joins the concurrency group.
+# No main run is cancelled for another (each has its own concurrency group): a cancelled one was stopped by hand or
+# by a timeout, and re-running it is safe. Within a day re-run its failed jobs; after that, all of them (the image
+# jobs keep their digest artifacts for 1 day, which a manifest-only re-run needs).
 set -euo pipefail
 
 fail() { echo "::error::$*" >&2; exit 1; }
@@ -25,9 +27,9 @@ for wf in .github/workflows/ci.yml .github/workflows/image.yml; do
   IFS=$'\t' read -r _ status conclusion id <<< "$line"
   [ "$status" = completed ] || fail "$wf on main for $sha is $status (run $id): wait for it, then re-run this job"
   if [ "$conclusion" = cancelled ]; then
-    fail "$wf on main for $sha was cancelled (run $id; a later main run superseded it in the image concurrency group):" \
-      "tag a later green main commit whose pyproject still says the version. Do not re-run that old main run: its" \
-      "manifest job would move :main back to this commit"
+    fail "$wf on main for $sha was cancelled (run $id): re-run that main run (within a day, re-run the failed jobs;" \
+      "after that, re-run all jobs: the image jobs keep their digest artifacts for 1 day; its manifest job never" \
+      "moves :main back, main-moves-forward.sh), or tag a later green main commit whose pyproject still says the version"
   fi
   [ "$conclusion" = success ] || fail "$wf on main for $sha concluded $conclusion (run $id): release a later green commit"
 done

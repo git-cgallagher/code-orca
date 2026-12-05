@@ -131,8 +131,8 @@ moves it. Any other registry or API error fails the job (re-run it). A push alwa
 scheduled or manual run on a commit `:main` has moved past publishes nothing and attests nothing. The attestations
 name the index digest read back from `:sha-<short>` (no other run writes it), or, on a scheduled or manual run,
 from `:main` only while it still lists that run's two images. The check and the write are a few seconds apart:
-two main runs whose `manifest` jobs meet in those seconds can still leave `:main` one commit behind, until the next
-main run (the weekly one at the latest) moves it on.
+two main runs whose `manifest` jobs meet in those seconds can still leave `:main` on the older of their two
+commits, until the next main run (the weekly one at the latest) moves it on.
 
 **Releasing X.Y.Z:**
 

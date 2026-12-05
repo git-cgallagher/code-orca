@@ -604,8 +604,8 @@ Container (for the image phase):
    (same trust boundary: only Chris and his agents push branches; fork PRs get a read-only token). The fix for
    both is consumer-side: `bin/codeorca` verifying the attestation (Phase 5). arm64 is not grype-scanned.
    `:main` race: `main-moves-forward.sh` decides a few seconds before the tags are written, so two main runs whose
-   `manifest` jobs meet in those seconds can still leave `:main` one commit behind; the next main run (the weekly one
-   at the latest) moves it on. A lock would need a serialized step, and a concurrency group would cancel it.
+   `manifest` jobs meet in those seconds can still leave `:main` on the older of their two commits; the next main run
+   (the weekly one at the latest) moves it on. A lock would need a serialized step, and a concurrency group would cancel it.
    Security updates between base bumps: the weekly schedule re-scans and re-pushes `:main` but cannot change it
    (digest-pinned base, all cache hits, no `apt-get upgrade`); Debian fixes arrive only with an ansible-runtime
    digest bump. Delivering them weekly (`no-cache` on `schedule` + an `apt-get upgrade` layer) would give up the

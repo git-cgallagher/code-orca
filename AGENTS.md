@@ -449,6 +449,13 @@ Ansible (core 2.21.5):
   (2.22.x) while the image runs its base's 2.21.5, so `_is_check_unsupported` is also unit-tested with both
   versions' result shapes (`CHECK_MODE_SKIPS` in `tests/ansible/test_adapter.py`). Checked on 2.21.5, 2.21.7,
   2.22.0 and 2.22.1.
+- **ansible-core 2.22 changes how secrets reach the callback.** Per its changelog, a failing `run_command` no
+  longer replaces password-like arguments in `cmd` with `********` and no longer cleans `msg`, and callbacks now
+  receive results with Ansible's own registered secrets already replaced by `$REDACTED$`. Seen with a throwaway
+  module calling `run_command(..., check_rc=True)` (2026-12-05): on 2.21.7 the event's `result.cmd` is a string
+  ending `'--password=********'`; on 2.22.1 it is a list with the value in clear. The redactor still masks every
+  value code-orca registered, so the difference reaches only values neither code-orca nor Ansible registered, and
+  only a pip install on 2.22: the image stays on its base's 2.21.5.
 - **ansible-playbook's exit code is not a bitmask, and 4 means two things**: `ExitCode.PARSER_ERROR` and
   `HOST_UNREACHABLE` are both 4 at 2.21.5, a run with failed *and* unreachable hosts exits 4 (unreachable wins),
   and `RUN_FAILED_BREAK_PLAY` (8) never leaves `PlaybookExecutor`. The status is built from the stats event

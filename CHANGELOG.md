@@ -6,10 +6,14 @@
   GitHub would cancel the pending run whenever a third main run joined, and a cancelled push run would leave its
   commit without the `:sha-<short>` a release promotes (it had not happened yet); each main run now has a group of
   its own. Main runs can overlap, so the `manifest` job moves `:main` only forward
-  (`.github/ci/main-moves-forward.sh`: to main's head, or to a descendant of the commit `:main` holds), still tags
-  every push's `:sha-<short>`, and attests the index read back from `:sha-<short>` rather than from `:main`. A
-  scheduled or manual run on a commit `:main` has moved past publishes nothing. Re-running an old main run no
-  longer moves `:main` back.
+  (`.github/ci/main-moves-forward.sh`: to main's head, or to a descendant of the commit `:main` holds). A push
+  writes its `:sha-<short>`, reads it back and attests that index before anything decides about `:main`, then writes
+  `:main` from the same two images. An API or registry error deciding or writing `:main` leaves `:main` where it is,
+  with a warning, and the run green: a red push run would block that commit's release. A scheduled or manual run
+  on a commit `:main` has moved past publishes nothing. Re-running a main run no longer moves `:main` back, but
+  only for runs of commits that include this change: a main image run of an older commit still writes `:main`
+  unconditionally, so never re-run one (for example 0906450's push run 42292488792 and its weekly runs, or the
+  runs for 562d946 and 35edd26).
 - Releases promote, never rebuild: a `v*` tag push runs only the new `release` job in `image.yml`, which checks the
   tag (`release-check.sh`), that `main`'s own `ci` and `image` push runs passed for the commit (`main-runs-green.sh`,
   through the Actions runs API, since the tag run's own jobs share the SHA) and that `:sha-<short>` is that commit's

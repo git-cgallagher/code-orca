@@ -417,7 +417,10 @@ def test_main_runs_green(fakes):
         ([run_("ci.yml"), run_("image.yml", sha="f" * 40)], "no push run of .github/workflows/image.yml"),
         ([run_("ci.yml"), run_("image.yml", status="in_progress", conclusion=None, id=42)], "is in_progress (run 42)"),
         ([run_("ci.yml", conclusion="failure"), run_("image.yml")], "concluded failure"),
-        ([run_("ci.yml"), run_("image.yml", conclusion="cancelled", id=3)], "was cancelled (run 3): re-run that main"),
+        (
+            [run_("ci.yml"), run_("image.yml", conclusion="cancelled", id=3)],
+            "was cancelled (run 3): re-run that main run (within a day, re-run the failed jobs; after that, re-run all",
+        ),
         # the newest run (highest id) decides
         ([run_("ci.yml"), run_("image.yml", id=1), run_("image.yml", conclusion="failure", id=9)], "failure"),
     ],
@@ -495,12 +498,26 @@ def test_an_unreadable_or_foreign_main_proves_nothing(fakes, repo, main_history)
         assert out == {"main": "true"}
 
 
-@pytest.mark.parametrize("failure", ["registry", "api"])
-def test_an_error_fails_and_never_decides(fakes, repo, main_history, failure):
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [("registry", "503 Service Unavailable"), ("api", "could not read main's head"), ("garbage", "not a commit SHA")],
+)
+def test_an_api_or_registry_error_leaves_main(fakes, repo, main_history, failure, message):
+    # c2 descends from c1, which :main holds, so :main would move to it; after an error nothing is safe to decide. The
+    # step still succeeds: on a push the commit's :sha-<short> is already out and attested, and a red run would block
+    # its release.
     c1, c2, c3 = main_history
-    proc, out = forward(fakes, repo, c2, head=c3, held=c1, error=failure == "registry", gh_error=failure == "api")
-    assert proc.returncode == 1 and "::error::" in proc.stderr
-    assert out == {}
+    head = "not-a-sha" if failure == "garbage" else c3
+    proc, out = forward(fakes, repo, c2, head=head, held=c1, error=failure == "registry", gh_error=failure == "api")
+    assert proc.returncode == 0, proc.stderr
+    assert out == {"main": "false"}
+    assert "::warning::" in proc.stderr and message in proc.stderr and "::error::" not in proc.stderr
+
+
+def test_an_api_error_leaves_main_even_on_main_s_head(fakes, repo, main_history):
+    c1, c3 = main_history[0], main_history[2]
+    proc, out = forward(fakes, repo, c3, head=c3, held=c1, gh_error=True)  # the head cannot be read, so it is unknown
+    assert proc.returncode == 0 and out == {"main": "false"} and "::warning::" in proc.stderr
 
 
 def test_only_a_full_sha_of_a_commit_in_the_checkout(fakes, repo, main_history):

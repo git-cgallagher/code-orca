@@ -3,11 +3,14 @@ name: image
 # The code-orca-runtime image (container/Dockerfile, target `runtime`), modelled on
 # ansible-runtime/.github/workflows/build.yml. See docs/CONTAINER.md.
 # PR: build on both architectures, smoke-test, scan. Nothing is pushed.
-# main (push, weekly schedule, manual run): the same, then a push gets :sha-<short>, and :main moves
-#   when this commit is main's head or descends from the commit :main holds. Every push to main
-#   builds (no paths filter) and no main run is cancelled for another (see `concurrency`), so every
-#   main commit whose run passed has a :sha-<short> to release. Main runs can overlap, so an older
-#   commit's run may finish last: .github/ci/main-moves-forward.sh keeps :main from moving back.
+# main (push, weekly schedule, manual run): the same, then a push gets :sha-<short> (written, read
+#   back and attested before anything decides about :main), and :main moves when this commit is
+#   main's head or descends from the commit :main holds. Every push to main builds (no paths filter)
+#   and no main run is cancelled for another (see `concurrency`), so every main commit whose run
+#   passed has a :sha-<short> to release. Main runs can overlap, so an older commit's run may finish
+#   last: .github/ci/main-moves-forward.sh keeps :main from moving back. An API or registry error
+#   deciding or (on a push) writing :main leaves it where it is with a warning, and the run green:
+#   a red push run would block that commit's release (.github/ci/main-runs-green.sh).
 # Tag v* (push only; the `release` job, no build): promotes the :sha-<short> image main's run built
 #   and tested to :X.Y.Z, so a release is byte-for-byte what main tested. Checks first:
 #   .github/ci/release-check.sh (strict vX.Y.Z, equal to pyproject.toml's version, on main) and
@@ -21,9 +24,9 @@ name: image
 #   "release tags: create" (only the admin role creates v*) and "release tags: locked" (nobody moves
 #   or deletes one). See docs/CONTAINER.md.
 # Weekly: re-run the build, smoke test and grype against a fresh vulnerability database, and
-#   re-push :main. It does NOT pick up Debian security updates: the base is pinned by digest and
-#   the layers come from the cache, so the image only changes when the base digest is bumped
-#   (Dependabot's docker entry). A schedule runs on main, so it never produces a release tag.
+#   re-push :main (only forward). It does NOT pick up Debian security updates: the base is pinned
+#   by digest and the layers come from the cache, so the image only changes when the base digest is
+#   bumped (Dependabot's docker entry). A schedule runs on main, so it never produces a release tag.
 # A manual run on any other branch builds and tests only (PUBLISH is false there). A manual run on a
 #   tag does nothing: only a tag push releases.
 on:
@@ -171,7 +174,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Joins the two per-arch digests into one multi-arch index under the tags, then attests it.
+  # Joins the two per-arch digests into one multi-arch index under the tags, then attests it. A push:
+  # :sha-<short>, attested, then :main if it moves forward. A scheduled or manual run: :main if it moves
+  # forward, attested; else nothing.
   manifest:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: image
@@ -201,60 +206,47 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Main runs overlap (no shared concurrency group), so an older commit's run can finish after a newer
-      # one's: :main moves only to main's head or to a descendant of the commit it holds. Decided right
-      # before the tags are written; a newer run writing :main in those seconds can still lose (AGENTS.md).
-      - name: Does this commit move :main forward
-        id: forward
+      # one's: :main moves only to main's head or to a descendant of the commit it holds
+      # (.github/ci/main-moves-forward.sh; an API or registry error there leaves :main where it is, with a
+      # warning). Each check runs right before the :main write it decides; a newer run writing :main in
+      # those seconds can still win (AGENTS.md). A scheduled or manual run writes only :main, so it asks
+      # here; a push asks only after its :sha-<short> is written and attested (below).
+      - name: Does this scheduled or manual run move :main forward
+        id: forward_scheduled
+        if: github.event_name != 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/ci/main-moves-forward.sh "$IMAGE" "$GITHUB_SHA"
 
-      # :main when the step above says so; a push to main always gets :sha-<short>, which a release
-      # later promotes. Skipped when neither applies (a scheduled or manual run on a commit :main has
-      # moved past), so the Create step sees no tags and publishes nothing.
-      - name: Tags
-        id: meta
-        if: github.event_name == 'push' || steps.forward.outputs.main == 'true'
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
-        with:
-          images: ${{ env.IMAGE }}
-          flavor: |
-            latest=false
-          tags: |
-            type=raw,value=main,enable=${{ steps.forward.outputs.main == 'true' }}
-            type=sha,prefix=sha-,enable=${{ github.event_name == 'push' }}
-
-      # The attested digest is read back from a tag no other run writes (:sha-<short>, on a push); a
-      # scheduled or manual run wrote only :main, which a newer run may already have moved on.
+      # A push: its :sha-<short> (what a release promotes), always, before anything decides about :main.
+      # A scheduled or manual run: :main when the step above said so, else nothing. One tag, read back
+      # for the attested digest: :sha-<short> no other run writes; :main only while it still lists this
+      # run's two images (a newer run may have moved it on since).
       - name: Create the multi-arch manifest
         id: create
         working-directory: ${{ runner.temp }}/digests
         env:
-          TAGS: ${{ steps.meta.outputs.tags }}
+          MAIN: ${{ steps.forward_scheduled.outputs.main }}
         run: |
-          tags=()
-          while IFS= read -r t; do [ -n "$t" ] && tags+=("$t"); done <<< "$TAGS"
-          if [ "${#tags[@]}" -eq 0 ]; then
-            # only a scheduled or manual run whose commit :main has moved past gets here
-            if [ "$GITHUB_EVENT_NAME" = push ]; then echo "::error::no tags for $GITHUB_REF"; exit 1; fi
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag=$IMAGE:sha-${GITHUB_SHA::7}
+          elif [ "$MAIN" = true ]; then
+            tag=$IMAGE:main
+          else
             echo "::notice::$GITHUB_SHA does not move :main (previous step): this $GITHUB_EVENT_NAME run publishes nothing"
             exit 0
           fi
-          args=()
-          for t in "${tags[@]}"; do args+=(-t "$t"); done
           sources=()
           for d in *; do sources+=("$IMAGE@sha256:$d"); done
           if [ "${#sources[@]}" -ne 2 ]; then echo "::error::expected 2 digests, got ${#sources[@]}"; exit 1; fi
-          docker buildx imagetools create "${args[@]}" "${sources[@]}"
-          ref=$IMAGE:main
-          for t in "${tags[@]}"; do [ "$t" = "$IMAGE:main" ] || ref=$t; done
-          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')
-          case $digest in sha256:*) ;; *) echo "::error::could not resolve $ref to a digest (got '$digest')"; exit 1 ;; esac
+          docker buildx imagetools create -t "$tag" "${sources[@]}"
+          digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          case $digest in sha256:*) ;; *) echo "::error::could not resolve $tag to a digest (got '$digest')"; exit 1 ;; esac
           listed=$(docker buildx imagetools inspect --raw "$IMAGE@$digest" |
             python3 -c 'import json, sys; print(" ".join(sorted(m["digest"] for m in json.load(sys.stdin)["manifests"])))')
           ours=$(printf 'sha256:%s\n' * | LC_ALL=C sort | paste -sd ' ' -)
           if [ "$listed" != "$ours" ]; then
-            if [ "$ref" != "$IMAGE:main" ]; then echo "::error::$ref ($digest) does not list this run's images"; exit 1; fi
+            if [ "$tag" != "$IMAGE:main" ]; then echo "::error::$tag ($digest) does not list this run's images"; exit 1; fi
             echo "::notice::a newer run moved :main on before this run read it back: nothing of this run's to attest"
             exit 0
           fi
@@ -293,6 +285,29 @@ jobs:
           sbom-path: ${{ runner.temp }}/sbom.spdx.json
           push-to-registry: true
         if: steps.create.outputs.digest != ''
+
+      # A push, now that its :sha-<short> is written and attested: may :main move to this commit? Asked
+      # right before the write, as on a scheduled run.
+      - name: Does this push move :main forward
+        id: forward_push
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/ci/main-moves-forward.sh "$IMAGE" "$GITHUB_SHA"
+
+      # From the same two images as :sha-<short>, so the same index digest it was attested under (the
+      # weekly runs re-create :main from the same two digests and get the same index). A failed write
+      # leaves :main where it is, with a warning: a red push run would block this commit's release
+      # (main-runs-green.sh) over a tag the next main run moves anyway.
+      - name: Move :main to this push's image
+        if: steps.forward_push.outputs.main == 'true'
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          sources=()
+          for d in *; do sources+=("$IMAGE@sha256:$d"); done
+          if ! docker buildx imagetools create -t "$IMAGE:main" "${sources[@]}"; then
+            echo "::warning::could not write $IMAGE:main: it stays where it is until a later main run moves it"
+          fi
 
   # A v* tag push: promote the image main built and tested for that commit. No build: the platform
   # manifests are exactly main's :sha-<short>; only the index is new (X.Y.Z annotations). Its

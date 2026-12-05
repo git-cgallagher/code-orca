@@ -103,7 +103,7 @@ CODEORCA_IMAGE=ghcr.io/git-cgallagher/code-orca-runtime:X.Y.Z bin/codeorca docto
 | Trigger | Builds + smoke + scan | Pushes |
 |---|---|---|
 | pull request (every PR: no path filter, so the checks can be required) | amd64 + arm64 | nothing |
-| push to `main` (every push: no path filter, and no main run is cancelled for another, so every main commit whose run passed has a `:sha-<short>` a release can promote) | amd64 + arm64 | `:sha-<short>`; `:main` when the commit moves it forward (below) |
+| push to `main` (every push: no path filter, and no main run is cancelled for another, so every main commit whose run passed has a `:sha-<short>` a release can promote) | amd64 + arm64 | `:sha-<short>`, attested first; then `:main` when the commit moves it forward (below) |
 | weekly schedule (Monday 07:00 UTC, on `main`) | amd64 + arm64 (grype with a fresh vulnerability database) | `:main` only, when the commit moves it forward (else nothing), never a release tag. Not a Debian update: the base is pinned by digest and the layers come from the cache, so the image changes only when the base digest is bumped (Dependabot's `docker` entry) |
 | manual run (`workflow_dispatch`) | amd64 + arm64 (nothing on a tag) | `:main` on `main`, when the commit moves it forward; nothing on any other branch or tag |
 | tag push `v*` (the `release` job) | nothing: promotes main's `:sha-<short>` | `:X.Y.Z`; `:X.Y` and `:latest` only when it is the highest counted release of its line / overall |
@@ -122,17 +122,25 @@ multi-arch index, both pushed to the registry. `image (amd64)` and `image (arm64
 concurrency group and cancels it when another run joins, so a single main group would cancel a pending push run
 whenever three main runs met, and that commit would never get its `:sha-<short>`. Each run on `main` therefore has
 a group of its own (`image-main-run-<run id>`); pull requests, tags and other branches keep one group per ref. Main
-runs can now overlap and finish out of order, so before it writes any tag the `manifest` job asks
+runs can now overlap and finish out of order, so right before it writes `:main` the `manifest` job asks
 `.github/ci/main-moves-forward.sh` (from a full-history checkout) whether `:main` may move to its commit: yes when
 the commit is `main`'s head at that moment, or is the commit `:main` holds (its images'
 `org.opencontainers.image.revision` label) or a descendant of it; no otherwise. A `:main` the registry reports as
 "not found", or whose label is missing or names a commit the checkout lacks, proves nothing: then only the head
-moves it. Any other registry or API error fails the job (re-run it). A push always gets its `:sha-<short>`; a
-scheduled or manual run on a commit `:main` has moved past publishes nothing and attests nothing. The attestations
-name the index digest read back from `:sha-<short>` (no other run writes it), or, on a scheduled or manual run,
-from `:main` only while it still lists that run's two images. The check and the write are a few seconds apart:
-two main runs whose `manifest` jobs meet in those seconds can still leave `:main` on the older of their two
-commits, until the next main run (the weekly one at the latest) moves it on.
+moves it.
+
+A push writes its `:sha-<short>` first, reads it back (no other run writes that tag) and attests that index digest;
+only then does it ask about `:main`, and it writes `:main` from the same two images, which gives the same index
+digest (the weekly runs re-create `:main` from the same two digests and get the same index). Nothing about `:main`
+can cost a push its `:sha-<short>`. A scheduled or manual run writes only `:main`, so it asks first, and attests
+`:main` only while it still lists that run's two images; one on a commit `:main` has moved past publishes nothing
+and attests nothing. An API or registry error in the check, or in writing `:main` after a push, leaves `:main` where
+it is with a warning, and the run stays green: a red push run would block that commit's release
+(`main-runs-green.sh`) over a tag the next main run moves anyway. A failure writing, reading back or attesting
+`:sha-<short>` fails the run: within a day, re-run the failed jobs; after that, re-run all jobs (the image jobs keep
+their digest artifacts for 1 day, `retention-days: 1`). The check and the `:main` write are a few seconds apart: two
+main runs whose `manifest` jobs meet in those seconds can still leave `:main` on the older of their two commits,
+until the next main run (the weekly one at the latest) moves it on.
 
 **Releasing X.Y.Z:**
 
@@ -141,8 +149,12 @@ commits, until the next main run (the weekly one at the latest) moves it on.
    `codeorca --version` reads the installed package's metadata, so `pyproject.toml` is the only version source.
 2. Wait until `main`'s `ci` and `image` runs for the commit you will tag have passed (`image` publishes its
    `:sha-<short>`). Any later `main` commit works as long as pyproject still says `X.Y.Z`. If that commit's image
-   run failed or was cancelled by hand, re-run it (its `manifest` job publishes the commit's `:sha-<short>` and
-   moves `:main` only forward, so an old commit's re-run leaves `:main` alone), or tag a later green commit.
+   run failed or was cancelled by hand, re-run it: within a day, re-run the failed jobs; after that, re-run all jobs
+   (the image jobs keep their digest artifacts for 1 day). Its `manifest` job publishes the commit's `:sha-<short>`
+   and moves `:main` only forward, so an old commit's re-run leaves `:main` alone. That holds only for main runs of
+   commits that include the forward check (`.github/ci/main-moves-forward.sh`): a main image run of an older commit
+   still writes `:main` unconditionally, so never re-run one (for example 0906450's push run 42292488792 and its
+   weekly runs, or the runs for 562d946 and 35edd26). Or tag a later green commit.
 3. Tag that commit and push only that tag: `git tag -a vX.Y.Z <sha> -m "vX.Y.Z"`, `git push origin vX.Y.Z`
    (never `--tags`). Chris pushes it, or an agent on his in-session instruction naming the version (AGENTS.md,
    "Release tags").

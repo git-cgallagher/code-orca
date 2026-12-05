@@ -10,7 +10,10 @@
 # descendant of it. Otherwise main=false, with the reason as a notice: a newer commit's run moved :main already.
 # A :main the registry says is "not found", or whose images carry no single full-SHA revision label, or a revision
 # this checkout does not have, proves nothing: then only the head check counts (a warning, except for "not found").
-# Any other registry or API error fails.
+# An API or registry error leaves :main where it is: main=false with a warning, and exit 0. On a push the manifest job
+# has already written and attested the commit's :sha-<short> when it asks, and a red push run would block that commit's
+# release (main-runs-green.sh) over a tag the next main run moves anyway. Only a <commit> that is not a full SHA or not
+# in this checkout fails (a broken workflow, not the registry).
 # Writes main=true|false to $GITHUB_OUTPUT (stdout without it).
 set -euo pipefail
 
@@ -23,11 +26,17 @@ out=${GITHUB_OUTPUT:-/dev/stdout}
 full_sha='^[0-9a-f]{40}$'
 
 decide() { echo "main=$1" >> "$out"; }
+# an API or registry error: no decision is safe, so :main stays (the run stays green)
+leave() {
+  echo "::warning::$*: $image:main stays where it is until a later main run moves it" >&2
+  decide false
+  exit 0
+}
 
 printf '%s\n' "$commit" | grep -Eq "$full_sha" || fail "not a full commit SHA: '$commit'"
 
-head=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) || fail "could not read main's head"
-printf '%s\n' "$head" | grep -Eq "$full_sha" || fail "main's head is not a commit SHA: '$head'"
+head=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) || leave "could not read main's head (API error)"
+printf '%s\n' "$head" | grep -Eq "$full_sha" || leave "main's head is not a commit SHA: '$head'"
 if [ "$head" = "$commit" ]; then
   echo "$commit is main's head: :main moves to it" >&2
   decide true
@@ -44,7 +53,7 @@ if ! images=$(docker buildx imagetools inspect "$image:main" --format '{{json .I
       decide false
       exit 0 ;;
   esac
-  fail "could not read $image:main (registry error, not 'not found'): $msg"
+  leave "could not read $image:main (registry error, not 'not found'): $msg"
 fi
 
 # The revision label all of :main's images agree on; empty when one lacks it, they differ, or the shape is unexpected.

@@ -437,9 +437,18 @@ Ansible (core 2.21.5):
   `~/.ansible/tmp` (its arguments verbatim; `no_log` does not scrub the payload).
 - **`ansible.builtin.command` in check mode says "Command would have run if not in check mode"**, not "does not
   support check mode" (that wording is `module_utils/basic.py` and the action base class); `script` says "Check
-  mode is not supported for this task.", `fetch` "check mode not (yet) supported for this module", and `raw` skips
-  with **no message at all**: the callback matches the wordings and treats a check-mode skip with no `msg` and no
-  `skip_reason` as unsupported (a `when:` skip always has a reason; a `no_log` skip has lost it, residual).
+  mode is not supported for this task.", `fetch` "check mode not (yet) supported for this module", and `raw` and
+  `wait_for_connection` skip with **no message at all**: the callback matches the wordings and treats a check-mode
+  skip with no `msg` and no `skip_reason` as unsupported (a `when:` skip always has a reason; a `no_log` skip has
+  lost it, residual).
+- **ansible-core 2.22 gives `raw` and `wait_for_connection` a check-mode message** ("Task `raw` did not execute
+  due to check_mode", "`wait_for_connection` did not execute due to check mode"; both still `skipped`), so the
+  no-message rule above no longer sees them: with the `ansible` extra moved to `<2.23`, the `raw` task in
+  `test_raw_script_and_fetch_are_check_unsupported` stopped counting until the pattern learned "did not execute due
+  to check mode", either spelling (2026-12-05). CI's `test` job installs the newest ansible-core the extra allows
+  (2.22.x) while the image runs its base's 2.21.5, so `_is_check_unsupported` is also unit-tested with both
+  versions' result shapes (`CHECK_MODE_SKIPS` in `tests/ansible/test_adapter.py`). Checked on 2.21.5, 2.21.7,
+  2.22.0 and 2.22.1.
 - **ansible-playbook's exit code is not a bitmask, and 4 means two things**: `ExitCode.PARSER_ERROR` and
   `HOST_UNREACHABLE` are both 4 at 2.21.5, a run with failed *and* unreachable hosts exits 4 (unreachable wins),
   and `RUN_FAILED_BREAK_PLAY` (8) never leaves `PlaybookExecutor`. The status is built from the stats event
@@ -599,3 +608,11 @@ Container (for the image phase):
    digest bump. Delivering them weekly (`no-cache` on `schedule` + an `apt-get upgrade` layer) would give up the
    exact-versions contract: Chris's decision.
 5. Reference project end to end in CI; consumer guide; v0.1.0.
+
+Outside the phases:
+- **Before the `ansible` extra allows ansible-core 2.23** (found moving it to 2.22, 2026-12-05): 2.22 deprecates
+  `skipped` results from modules and action plugins (removal in 2.25; the user-facing warning is commented out in
+  2.22, marked for 2.23) and adds `AnsibleActionNoCheckMode`, "available for use in ansible-core 2.23+", whose
+  result is `changed: false` plus the message and not skipped, so the task would report `ok`. `_is_check_unsupported`
+  starts from a skipped status and would miss it: check 2.23's statuses and wordings (the edge fixture's `raw`,
+  `script` and `fetch` tasks under `--check`) and give the callback a second signal before widening the range.

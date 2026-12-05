@@ -103,9 +103,9 @@ CODEORCA_IMAGE=ghcr.io/git-cgallagher/code-orca-runtime:X.Y.Z bin/codeorca docto
 | Trigger | Builds + smoke + scan | Pushes |
 |---|---|---|
 | pull request (every PR: no path filter, so the checks can be required) | amd64 + arm64 | nothing |
-| push to `main` (every push: no path filter, so every main commit normally gets a `:sha-<short>` a release can promote; a run cancelled while pending does not) | amd64 + arm64 | `:main`, `:sha-<short>` |
-| weekly schedule (Monday 07:00 UTC, on `main`) | amd64 + arm64 (grype with a fresh vulnerability database) | `:main` only, never a release tag. Not a Debian update: the base is pinned by digest and the layers come from the cache, so the image changes only when the base digest is bumped (Dependabot's `docker` entry) |
-| manual run (`workflow_dispatch`) | amd64 + arm64 (nothing on a tag) | `:main` on `main`; nothing on any other branch or tag |
+| push to `main` (every push: no path filter, and no main run is cancelled for another, so every main commit whose run passed has a `:sha-<short>` a release can promote) | amd64 + arm64 | `:sha-<short>`; `:main` when the commit moves it forward (below) |
+| weekly schedule (Monday 07:00 UTC, on `main`) | amd64 + arm64 (grype with a fresh vulnerability database) | `:main` only, when the commit moves it forward (else nothing), never a release tag. Not a Debian update: the base is pinned by digest and the layers come from the cache, so the image changes only when the base digest is bumped (Dependabot's `docker` entry) |
+| manual run (`workflow_dispatch`) | amd64 + arm64 (nothing on a tag) | `:main` on `main`, when the commit moves it forward; nothing on any other branch or tag |
 | tag push `v*` (the `release` job) | nothing: promotes main's `:sha-<short>` | `:X.Y.Z`; `:X.Y` and `:latest` only when it is the highest counted release of its line / overall |
 
 Each architecture builds on its own native runner (`image (amd64)` on `ubuntu-24.04`, `image (arm64)` on
@@ -118,6 +118,22 @@ by digest; the `manifest` job joins the two digests under the tags, then attache
 multi-arch index, both pushed to the registry. `image (amd64)` and `image (arm64)` are required checks on the
 "main protection" ruleset (since 2026-11-04), next to `test`; do not rename them.
 
+**No main run is cancelled for another; `:main` moves only forward.** GitHub keeps at most one pending run per
+concurrency group and cancels it when another run joins, so a single main group would cancel a pending push run
+whenever three main runs met, and that commit would never get its `:sha-<short>`. Each run on `main` therefore has
+a group of its own (`image-main-run-<run id>`); pull requests, tags and other branches keep one group per ref. Main
+runs can now overlap and finish out of order, so before it writes any tag the `manifest` job asks
+`.github/ci/main-moves-forward.sh` (from a full-history checkout) whether `:main` may move to its commit: yes when
+the commit is `main`'s head at that moment, or is the commit `:main` holds (its images'
+`org.opencontainers.image.revision` label) or a descendant of it; no otherwise. A `:main` the registry reports as
+"not found", or whose label is missing or names a commit the checkout lacks, proves nothing: then only the head
+moves it. Any other registry or API error fails the job (re-run it). A push always gets its `:sha-<short>`; a
+scheduled or manual run on a commit `:main` has moved past publishes nothing and attests nothing. The attestations
+name the index digest read back from `:sha-<short>` (no other run writes it), or, on a scheduled or manual run,
+from `:main` only while it still lists that run's two images. The check and the write are a few seconds apart:
+two main runs whose `manifest` jobs meet in those seconds can still leave `:main` one commit behind, until the next
+main run (the weekly one at the latest) moves it on.
+
 **Releasing X.Y.Z:**
 
 1. In a PR, set `version = "X.Y.Z"` in `pyproject.toml` (and the CHANGELOG), and point
@@ -125,8 +141,8 @@ multi-arch index, both pushed to the registry. `image (amd64)` and `image (arm64
    `codeorca --version` reads the installed package's metadata, so `pyproject.toml` is the only version source.
 2. Wait until `main`'s `ci` and `image` runs for the commit you will tag have passed (`image` publishes its
    `:sha-<short>`). Any later `main` commit works as long as pyproject still says `X.Y.Z`. If that commit's image
-   run was cancelled (GitHub cancels a pending run when a third main run joins its concurrency group), tag a later
-   green commit; never re-run the old main run, whose manifest job would move `:main` back to it.
+   run failed or was cancelled by hand, re-run it (its `manifest` job publishes the commit's `:sha-<short>` and
+   moves `:main` only forward, so an old commit's re-run leaves `:main` alone), or tag a later green commit.
 3. Tag that commit and push only that tag: `git tag -a vX.Y.Z <sha> -m "vX.Y.Z"`, `git push origin vX.Y.Z`
    (never `--tags`). Chris pushes it, or an agent on his in-session instruction naming the version (AGENTS.md,
    "Release tags").

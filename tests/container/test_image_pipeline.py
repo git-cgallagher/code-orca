@@ -1,7 +1,8 @@
 """Static checks on container/Dockerfile and .github/workflows/image.yml for rules nothing else can test locally.
 
 The image is built and published only in CI (amd64 is never built on this Mac), so these pin the review fixes:
-the label build-args never rebuild layers, and a tag never builds: a release only promotes main's tested image.
+the label build-args never rebuild layers, a tag never builds (a release only promotes main's tested image), no
+main run is cancelled for another, and :main moves only forward.
 """
 
 from __future__ import annotations
@@ -72,6 +73,44 @@ def test_every_main_push_builds_and_every_v_tag_runs():
     push = WORKFLOW["on"]["push"]
     assert "paths" not in push  # a release promotes the commit's :sha-<short>, so every main commit needs one
     assert push["tags"] == ["v*"]  # a malformed v* tag fails release-check loudly
+
+
+def test_no_main_run_is_cancelled_for_another():
+    # GitHub keeps one PENDING run per concurrency group and cancels it when another run joins: with one main group,
+    # a third main run would cancel a pending push run, whose commit would never get the :sha-<short> a release needs.
+    # Every main run (push, schedule, manual) gets its own group; PRs, tags and other branches keep one per ref.
+    concurrency = WORKFLOW["concurrency"]
+    assert concurrency["group"] == (
+        "image-${{ github.ref == 'refs/heads/main' && format('main-run-{0}', github.run_id) || github.ref }}"
+    )
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    assert "queue" not in concurrency  # `queue: max` may not be combined with cancel-in-progress (PRs need it)
+    assert "concurrency" not in WORKFLOW["jobs"]["manifest"]  # a job-level group would cancel a pending job instead
+
+
+def test_main_moves_only_forward():
+    manifest = steps("manifest")
+    checkout = manifest[0]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0}  # main's history, for the ancestry
+    names = [s.get("name") for s in manifest]
+    forward = "Does this commit move :main forward"
+    assert names[names.index(forward) :][:3] == [forward, "Tags", "Create the multi-arch manifest"]  # right before
+    assert step("manifest", forward)["id"] == "forward"
+    assert '.github/ci/main-moves-forward.sh "$IMAGE" "$GITHUB_SHA"' in step("manifest", forward)["run"]
+    tags = step("manifest", "Tags")["with"]["tags"].splitlines()
+    assert "type=raw,value=main,enable=${{ steps.forward.outputs.main == 'true' }}" in tags
+    assert "type=sha,prefix=sha-,enable=${{ github.event_name == 'push' }}" in tags  # every push, whatever :main does
+    assert step("manifest", "Tags")["if"] == "github.event_name == 'push' || steps.forward.outputs.main == 'true'"
+
+
+def test_the_manifest_job_attests_only_its_own_index():
+    create = step("manifest", "Create the multi-arch manifest")["run"]
+    assert "head -n1" not in create  # the first tag was :main, which a newer run may have moved since
+    assert "ref=$IMAGE:main\n" in create and '[ "$t" = "$IMAGE:main" ] || ref=$t' in create  # :sha-<short> first
+    assert 'if [ "$GITHUB_EVENT_NAME" = push ]; then echo "::error::no tags' in create  # a push always tags
+    for name in ("Attest build provenance", "SBOM (SPDX)", "Attest the SBOM"):
+        assert step("manifest", name)["if"] == "steps.create.outputs.digest != ''"
 
 
 def test_the_release_promotes_main_s_image_and_never_builds():

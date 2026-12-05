@@ -1,7 +1,8 @@
-"""The release scripts .github/workflows/image.yml runs on a tag push: .github/ci/release-check.sh, refuse-overwrite.sh,
-release-source.sh, counted-releases.sh and main-runs-green.sh.
+"""The scripts .github/workflows/image.yml runs from .github/ci/: on a tag push release-check.sh, refuse-overwrite.sh,
+release-source.sh, counted-releases.sh and main-runs-green.sh; on main main-moves-forward.sh (may :main move?).
 
-release-check runs against throwaway git repos; the others against a fake ``docker`` or ``gh`` (nothing is called).
+release-check runs against throwaway git repos; the others against a fake ``docker`` or ``gh`` (nothing is called),
+main-moves-forward against both.
 """
 
 from __future__ import annotations
@@ -278,6 +279,11 @@ import json, os, subprocess, sys
 from urllib.parse import parse_qs, urlsplit
 assert sys.argv[1] == "api" and sys.argv[3] == "--jq", sys.argv
 url = urlsplit(sys.argv[2])
+if url.path.endswith("/git/ref/heads/main"):  # main's head, for main-moves-forward.sh
+    if os.environ.get("FAKE_GH_ERROR"):
+        print("gh: HTTP 502: Bad Gateway", file=sys.stderr); sys.exit(1)
+    body = {{"ref": "refs/heads/main", "object": {{"type": "commit", "sha": os.environ["FAKE_HEAD"]}}}}
+    sys.exit(subprocess.run(["jq", "-r", sys.argv[4]], input=json.dumps(body), text=True).returncode)
 q = {{k: v[0] for k, v in parse_qs(url.query).items()}}
 runs = json.load(open(os.environ["FAKE_RUNS"]))
 if "/workflows/" in url.path:
@@ -319,7 +325,7 @@ def fakes(tmp_path):
         (fakebin / name).chmod(0o755)
     images, runs_file = tmp_path / "images.json", tmp_path / "runs.json"
 
-    def run(script, *args, tags=None, indexes=None, runs=(), error=False):
+    def run(script, *args, tags=None, indexes=None, runs=(), error=False, cwd=None, extra_env=None):
         images.write_text(json.dumps({"tags": tags or {}, "indexes": indexes or {}}))
         runs_file.write_text(json.dumps(list(runs)))
         env = {
@@ -330,7 +336,8 @@ def fakes(tmp_path):
         }
         if error:
             env["FAKE_ERROR"] = "1"
-        return subprocess.run([str(script), *args], env=env, capture_output=True, text=True, timeout=60)
+        env |= extra_env or {}
+        return subprocess.run([str(script), *args], env=env, cwd=cwd, capture_output=True, text=True, timeout=60)
 
     return run
 
@@ -410,7 +417,7 @@ def test_main_runs_green(fakes):
         ([run_("ci.yml"), run_("image.yml", sha="f" * 40)], "no push run of .github/workflows/image.yml"),
         ([run_("ci.yml"), run_("image.yml", status="in_progress", conclusion=None, id=42)], "is in_progress (run 42)"),
         ([run_("ci.yml", conclusion="failure"), run_("image.yml")], "concluded failure"),
-        ([run_("ci.yml"), run_("image.yml", conclusion="cancelled", id=3)], "Do not re-run that old main run"),
+        ([run_("ci.yml"), run_("image.yml", conclusion="cancelled", id=3)], "was cancelled (run 3): re-run that main"),
         # the newest run (highest id) decides
         ([run_("ci.yml"), run_("image.yml", id=1), run_("image.yml", conclusion="failure", id=9)], "failure"),
     ],
@@ -418,3 +425,87 @@ def test_main_runs_green(fakes):
 def test_main_runs_not_green(fakes, runs, message):
     proc = fakes(GREEN, COMMIT, runs=runs)
     assert proc.returncode == 1 and message in proc.stderr
+
+
+# ------------------------------------------------------------------------------------------------ main-moves-forward
+FORWARD = CI / "main-moves-forward.sh"
+
+
+def forward(fakes, repo, sha, *, head, held=None, labels=None, error=False, gh_error=False):
+    """main-moves-forward.sh for <sha>, run in <repo>; main's head is <head>, and :main is absent unless it holds the
+    commit <held> (or carries <labels>, a fake index). Returns the process and what it wrote to GITHUB_OUTPUT."""
+    out = repo.parent / "forward-out"
+    out.unlink(missing_ok=True)
+    tags, indexes = {}, {}
+    if held is not None or labels is not None:
+        tags["img:main"] = INDEX
+        indexes[INDEX] = labels if labels is not None else index(revision=held)
+    env = {"FAKE_HEAD": head, "GITHUB_OUTPUT": str(out)}
+    if gh_error:
+        env["FAKE_GH_ERROR"] = "1"
+    proc = fakes(FORWARD, "img", sha, tags=tags, indexes=indexes, error=error, cwd=repo, extra_env=env)
+    outputs = dict(line.split("=", 1) for line in out.read_text().splitlines()) if out.exists() else {}
+    return proc, outputs
+
+
+@pytest.fixture
+def main_history(repo):
+    """Three commits on main, oldest first."""
+    return [commit(repo, f"0.0.{i}") for i in (1, 2, 3)]
+
+
+@pytest.mark.parametrize("held", [None, 0, 1])
+def test_main_s_head_moves_main(fakes, repo, main_history, held):
+    c3 = main_history[2]
+    proc, out = forward(fakes, repo, c3, head=c3, held=None if held is None else main_history[held])
+    assert proc.returncode == 0, proc.stderr
+    assert out == {"main": "true"}
+
+
+@pytest.mark.parametrize(("held", "moves"), [(0, "true"), (1, "true"), (2, "false")])
+def test_a_commit_behind_the_head_moves_main_only_forward(fakes, repo, main_history, held, moves):
+    # c2's run finishes after c3 was pushed: it may move :main on from c1 (or re-push c2), never back from c3
+    c2, c3 = main_history[1:]
+    proc, out = forward(fakes, repo, c2, head=c3, held=main_history[held])
+    assert proc.returncode == 0, proc.stderr
+    assert out == {"main": moves}
+    if moves == "false":
+        assert "a newer commit's run moved it" in proc.stderr
+
+
+def test_an_absent_main_is_left_for_main_s_head(fakes, repo, main_history):
+    c2, c3 = main_history[1:]
+    proc, out = forward(fakes, repo, c2, head=c3)
+    assert proc.returncode == 0, proc.stderr
+    assert out == {"main": "false"} and "does not exist" in proc.stderr
+
+
+def test_an_unreadable_or_foreign_main_proves_nothing(fakes, repo, main_history):
+    c1, c2, c3 = main_history
+    for labels in (
+        index(revision=None),  # no revision label
+        {"platforms": index()["platforms"], "revision": {"linux/amd64": c1, "linux/arm64": c2}},  # they differ
+        index(revision="not-a-commit"),
+        index(),  # a full SHA this checkout does not have
+    ):
+        proc, out = forward(fakes, repo, c2, head=c3, labels=labels)
+        assert proc.returncode == 0, proc.stderr
+        assert out == {"main": "false"} and "::warning::" in proc.stderr
+        proc, out = forward(fakes, repo, c3, head=c3, labels=labels)  # main's head still moves it
+        assert out == {"main": "true"}
+
+
+@pytest.mark.parametrize("failure", ["registry", "api"])
+def test_an_error_fails_and_never_decides(fakes, repo, main_history, failure):
+    c1, c2, c3 = main_history
+    proc, out = forward(fakes, repo, c2, head=c3, held=c1, error=failure == "registry", gh_error=failure == "api")
+    assert proc.returncode == 1 and "::error::" in proc.stderr
+    assert out == {}
+
+
+def test_only_a_full_sha_of_a_commit_in_the_checkout(fakes, repo, main_history):
+    c1, c3 = main_history[0], main_history[2]
+    proc, out = forward(fakes, repo, c3[:7], head=c3, held=c1)
+    assert proc.returncode == 1 and "not a full commit SHA" in proc.stderr and out == {}
+    proc, out = forward(fakes, repo, "e" * 40, head=c3, held=c1)
+    assert proc.returncode == 1 and "not in this checkout" in proc.stderr and out == {}

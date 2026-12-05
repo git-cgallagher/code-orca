@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- CI (`image.yml`): no main run is cancelled for another. With one `image-refs/heads/main` concurrency group,
+  GitHub would cancel the pending run whenever a third main run joined, and a cancelled push run would leave its
+  commit without the `:sha-<short>` a release promotes (it had not happened yet); each main run now has a group of
+  its own. Main runs can overlap, so the `manifest` job moves `:main` only forward
+  (`.github/ci/main-moves-forward.sh`: to main's head, or to a descendant of the commit `:main` holds), still tags
+  every push's `:sha-<short>`, and attests the index read back from `:sha-<short>` rather than from `:main`. A
+  scheduled or manual run on a commit `:main` has moved past publishes nothing. Re-running an old main run no
+  longer moves `:main` back.
 - Releases promote, never rebuild: a `v*` tag push runs only the new `release` job in `image.yml`, which checks the
   tag (`release-check.sh`), that `main`'s own `ci` and `image` push runs passed for the commit (`main-runs-green.sh`,
   through the Actions runs API, since the tag run's own jobs share the SHA) and that `:sha-<short>` is that commit's

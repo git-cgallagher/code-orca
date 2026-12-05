@@ -2,14 +2,21 @@
 
 The image is built and published only in CI (amd64 is never built on this Mac), so these pin the review fixes:
 the label build-args never rebuild layers, a tag never builds (a release only promotes main's tested image), no
-main run is cancelled for another, and :main moves only forward.
+main run is cancelled for another, and :main moves only forward. The manifest job's Create step also runs whole,
+against a fake ``docker``.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 from ruamel.yaml import YAML
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -111,6 +118,121 @@ def test_the_manifest_job_attests_only_its_own_index():
     assert 'if [ "$GITHUB_EVENT_NAME" = push ]; then echo "::error::no tags' in create  # a push always tags
     for name in ("Attest build provenance", "SBOM (SPDX)", "Attest the SBOM"):
         assert step("manifest", name)["if"] == "steps.create.outputs.digest != ''"
+
+
+# The Create step's script runs the way GitHub runs a `run:` with no `shell:` (`bash -e <file>`), against a fake
+# ``docker buildx imagetools`` whose registry is a JSON file: ``create`` points each -t tag at an index of the
+# sources, ``inspect`` reads a tag or digest back. FAKE_MOVE names a tag that "a newer run" points at OTHER right
+# after this run's create.
+IMAGE = "ghcr.io/git-cgallagher/code-orca-runtime"
+MAIN, SHA = f"{IMAGE}:main", f"{IMAGE}:sha-1234567"
+OTHER = "sha256:" + "f" * 64  # another commit's index, which :main holds before the step runs
+OURS = ["sha256:" + c * 64 for c in "ab"]  # this run's two platform digests (the downloaded artifact's file names)
+FAKE_DOCKER = (
+    f"#!{sys.executable}\n"
+    + """
+import hashlib, json, os, sys
+assert sys.argv[1:3] == ["buildx", "imagetools"], sys.argv
+path = os.environ["FAKE_REGISTRY"]
+reg = json.load(open(path))
+cmd, args = sys.argv[3], sys.argv[4:]
+if cmd == "create":
+    tags = [args[i + 1] for i, a in enumerate(args) if a == "-t"]
+    sources = [a for i, a in enumerate(args) if a != "-t" and (i == 0 or args[i - 1] != "-t")]
+    manifests = sorted(s.split("@", 1)[1] for s in sources)
+    digest = "sha256:" + hashlib.sha256(" ".join(manifests).encode()).hexdigest()
+    reg["indexes"][digest] = manifests
+    reg["tags"].update({t: digest for t in tags})
+    if os.environ.get("FAKE_MOVE"):
+        reg["tags"][os.environ["FAKE_MOVE"]] = os.environ["FAKE_OTHER"]
+    reg["created"].append(tags)
+    json.dump(reg, open(path, "w"))
+    sys.exit(0)
+assert cmd == "inspect", sys.argv
+raw = "--raw" in args
+args = [a for a in args if a != "--raw"]
+fmt = args[args.index("--format") + 1] if "--format" in args else None
+digest = args[0].split("@", 1)[1] if "@" in args[0] else reg["tags"][args[0]]
+if fmt == "{{json .Manifest.Digest}}":
+    print(json.dumps(digest))
+elif raw:
+    print(json.dumps({"manifests": [{"digest": d} for d in reg["indexes"][digest]]}))
+else:
+    assert fmt is None, sys.argv
+    print("Name: " + args[0])
+"""
+)
+
+
+def run_create(tmp_path, event, tags, move=None):
+    fakebin, digests = tmp_path / "fakebin", tmp_path / "digests"
+    fakebin.mkdir()
+    digests.mkdir()
+    (fakebin / "docker").write_text(FAKE_DOCKER)
+    (fakebin / "docker").chmod(0o755)
+    for d in OURS:
+        (digests / d.removeprefix("sha256:")).touch()
+    registry, script, out = tmp_path / "registry.json", tmp_path / "create.sh", tmp_path / "output"
+    registry.write_text(
+        json.dumps({"tags": {MAIN: OTHER}, "indexes": {OTHER: ["sha256:1", "sha256:2"]}, "created": []})
+    )
+    script.write_text(step("manifest", "Create the multi-arch manifest")["run"])
+    out.touch()
+    env = {
+        "PATH": f"{fakebin}{os.pathsep}{os.environ['PATH']}",
+        "IMAGE": IMAGE,
+        "TAGS": "".join(t + "\n" for t in tags),  # one per line, as docker/metadata-action writes them
+        "GITHUB_EVENT_NAME": event,
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_SHA": "1234567" + "0" * 33,
+        "GITHUB_OUTPUT": str(out),
+        "FAKE_REGISTRY": str(registry),
+        "FAKE_OTHER": OTHER,
+        **({"FAKE_MOVE": move} if move else {}),
+    }
+    proc = subprocess.run(["bash", "-e", str(script)], cwd=digests, env=env, capture_output=True, text=True)
+    return proc, json.loads(registry.read_text()), out.read_text()
+
+
+OURS_INDEX = "sha256:" + hashlib.sha256(" ".join(OURS).encode()).hexdigest()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="bash; not run on Windows")
+@pytest.mark.parametrize(
+    ("event", "tags", "move", "main_after", "digest"),
+    [
+        ("push", [MAIN, SHA], None, OURS_INDEX, OURS_INDEX),  # main's head: :main and :sha-<short>
+        ("push", [SHA], None, OTHER, OURS_INDEX),  # :main stays; the commit still gets :sha-<short>
+        ("push", [MAIN, SHA], MAIN, OTHER, OURS_INDEX),  # :main taken over at once: :sha-<short> is still ours
+        ("schedule", [MAIN], None, OURS_INDEX, OURS_INDEX),  # the weekly rebuild of main's head
+        ("schedule", [MAIN], MAIN, OTHER, ""),  # :main taken over before the read-back: nothing to attest
+        ("schedule", [], None, OTHER, ""),  # a commit :main moved past: publishes nothing, ends green
+    ],
+)
+def test_the_create_step_tags_and_attests_only_this_run_s_index(tmp_path, event, tags, move, main_after, digest):
+    proc, reg, out = run_create(tmp_path, event, tags, move)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert reg["created"] == ([tags] if tags else [])
+    assert reg["tags"][MAIN] == main_after
+    if SHA in tags:
+        assert reg["tags"][SHA] == OURS_INDEX
+    assert out == (f"digest={digest}\n" if digest else "")  # the attestation steps run only on a digest
+    if not digest:
+        assert "::notice::" in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="bash; not run on Windows")
+@pytest.mark.parametrize(
+    ("tags", "move", "error"),
+    [
+        ([], None, "::error::no tags for refs/heads/main"),  # a push always gets :sha-<short>
+        ([SHA], SHA, f"::error::{SHA} ({OTHER}) does not list this run's images"),
+    ],
+)
+def test_the_create_step_fails_a_push_it_cannot_tag(tmp_path, tags, move, error):
+    proc, _, out = run_create(tmp_path, "push", tags, move)
+    assert proc.returncode == 1 and error in proc.stdout
+    assert out == ""
 
 
 def test_the_release_promotes_main_s_image_and_never_builds():

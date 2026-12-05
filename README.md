@@ -17,8 +17,8 @@ SSM secrets and the SSM-backed redaction key, and the S3 state-backend bootstrap
 code-orca on `ansible-runtime`) and the `bin/codeorca` wrapper; see "Container" below and `docs/CONTAINER.md`.
 
 ```bash
-pip install -e '.[dev,ansible,aws]'    # ansible-core 2.21 (Ansible steps) and boto3 (SSM, S3 bootstrap); tests
-                                       # needing a missing extra, terraform or pwsh skip
+pip install -e '.[dev,ansible,aws]'    # ansible-core 2.21 or 2.22 (Ansible steps) and boto3 (SSM, S3 bootstrap);
+                                       # tests needing a missing extra, terraform or pwsh skip
 codeorca validate examples/reference/workflows/*.yaml
 codeorca schema export schema          # JSON Schema for editors (yaml-language-server modeline in the examples)
 ```

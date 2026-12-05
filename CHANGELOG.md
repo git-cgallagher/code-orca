@@ -18,6 +18,12 @@
 - CI: `image (amd64)` and `image (arm64)` are required checks on the "main protection" ruleset (2026-11-04).
 - Docs: the GHCR package `code-orca-runtime` was public from its first push (2026-11-04); `docs/CONTAINER.md`
   and AGENTS.md no longer describe making it public as a required manual step.
+- ansible-core 2.22: the `ansible` extra allows `>=2.21,<2.23` (it was `<2.22`), so a pip install and CI's `test`
+  job get 2.22.x; the image keeps its base's 2.21.5. On 2.22, `raw` and `wait_for_connection` skipped in check mode
+  carry a message ("... did not execute due to check mode"), which the callback's no-message rule missed: a `raw`
+  task under `--dry-run` would not have been listed in `check_unsupported`, so `check_unsupported: fail` would
+  not have failed the step. The callback now matches that wording too, and the check is a function,
+  `_is_check_unsupported`, unit-tested with the result shapes of both versions.
 
 - Phase 4 review fixes: `container/requirements/lock.sh` locks inside the image on the Dockerfile's literal
   `AS pinned-base` line again (it had read `ARG BASE_IMAGE=`, which names the stage since the Dependabot refactor,

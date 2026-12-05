@@ -451,6 +451,17 @@ def test_a_scheduled_run_whose_main_is_taken_over_attests_nothing(manifest_job):
 
 
 @BASH
+def test_a_scheduled_run_that_cannot_write_main_fails(manifest_job):
+    # unlike after a push, :main is all a scheduled run publishes, and no release depends on it (main-runs-green.sh
+    # counts push runs only): a registry error writing :main fails the run, and nothing is attested
+    c1, c2, c3 = manifest_job.commits
+    conclusion, log, reg = manifest_job("schedule", c3, head=c3, held=c2, fail=[MAIN])  # main's head: :main not read
+    assert conclusion == "failure"
+    assert reg["created"] == [] and reg["tags"][MAIN] == OTHER and attested(log) == ""
+    assert entry(log, SCHEDULED_CHECK)["ran"] and not entry(log, PUSH_CHECK)["ran"]
+
+
+@BASH
 def test_the_release_finds_the_sha_tag_a_push_wrote(manifest_job, tmp_path):
     c1, c2, c3 = manifest_job.commits
     conclusion, _, _ = manifest_job("push", c2, head=c3, held=c3)  # even a push whose commit :main moved past

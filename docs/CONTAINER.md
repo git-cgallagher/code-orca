@@ -138,9 +138,10 @@ and attests nothing. An API or registry error in the check, or in writing `:main
 it is with a warning, and the run stays green: a red push run would block that commit's release
 (`main-runs-green.sh`) over a tag the next main run moves anyway. A failure writing, reading back or attesting
 `:sha-<short>` fails the run: within a day, re-run the failed jobs; after that, re-run all jobs (the image jobs keep
-their digest artifacts for 1 day, `retention-days: 1`). The check and the `:main` write are a few seconds apart: two
-main runs whose `manifest` jobs meet in those seconds can still leave `:main` on the older of their two commits,
-until the next main run (the weekly one at the latest) moves it on.
+their digest artifacts for 1 day, `retention-days: 1`). A scheduled or manual run that cannot write or read back
+`:main`, or attest it, fails too, which blocks nothing: releases look only at push runs. The check and the `:main`
+write are a few seconds apart: two main runs whose `manifest` jobs meet in those seconds can still leave `:main` on
+the older of their two commits, until the next main run (the weekly one at the latest) moves it on.
 
 **Releasing X.Y.Z:**
 

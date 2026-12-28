@@ -77,13 +77,32 @@ DOCUMENTATION = """
 # A skipped result whose message says the module could not run in check mode. The wordings in ansible-core 2.21.5:
 # module_utils/basic.py and the action base class say "does not support check mode"; command/shell skip themselves
 # with "Command would have run if not in check mode"; action/script.py raises "Check mode is not supported for this
-# task."; action/fetch.py "check mode not (yet) supported for this module". action/raw.py returns ``skipped`` with
-# no message at all, which ``_result_event`` catches separately (a skip in check mode with no msg and no
-# ``skip_reason``: a ``when:`` or empty-loop skip always has one).
+# task."; action/fetch.py "check mode not (yet) supported for this module" (2.22 returns the same two messages
+# instead of raising). action/raw.py and action/wait_for_connection.py return ``skipped`` with no message at all on
+# 2.21, which ``_is_check_unsupported`` catches separately (a skip in check mode with no msg and no ``skip_reason``:
+# a ``when:`` or empty-loop skip always has one). 2.22 gives both a message, "Task `raw` did not execute due to
+# check_mode" and "`wait_for_connection` did not execute due to check mode", so the pattern matches either spelling.
 CHECK_UNSUPPORTED = re.compile(
-    r"does not support check mode|would have run if not in check mode|check mode (?:is )?not (?:\(yet\) )?supported",
+    r"does not support check mode|would have run if not in check mode|check mode (?:is )?not (?:\(yet\) )?supported"
+    r"|did not execute due to check[ _]mode",
     re.IGNORECASE,
 )
+
+
+def _is_check_unsupported(data: dict, skipped: bool, check_mode: bool | None) -> bool:
+    """Whether a result says its task was skipped because the module cannot run in check mode.
+
+    ``data`` is the result without its ``_ansible_*`` keys (already censored under ``no_log``), ``skipped`` whether
+    Ansible reported the result as skipped, ``check_mode`` the task's check mode."""
+    if not skipped:
+        return False
+    reasons = (data.get("msg"), data.get("skip_reason"), data.get("skipped_reason"))
+    if any(isinstance(text, str) and CHECK_UNSUPPORTED.search(text) for text in reasons):
+        return True
+    # raw and wait_for_connection on 2.21 (and any module that skips silently): in check mode with no reason at all;
+    # a censored result has lost its skip_reason too, so it cannot be told from a when: skip (residual)
+    return bool(check_mode) and not any(reasons) and "censored" not in data
+
 
 _INTERNAL_PREFIX = "_ansible_"
 
@@ -183,16 +202,9 @@ class CallbackModule(CallbackBase):
         if event_type == "runner" and isinstance(data.get("results"), list):
             data.pop("results")  # the per-item results were emitted as ``item`` events already
         msg = data.get("msg")
-        skipped = status == "skipped"
         task_fields = self._task_fields(result.task)
-        reasons = (msg, data.get("skip_reason"), data.get("skipped_reason"))
         no_log = bool(raw.get("_ansible_no_log")) or bool(getattr(result.task, "no_log", False))
-        check_unsupported = skipped and (
-            any(isinstance(text, str) and CHECK_UNSUPPORTED.search(text) for text in reasons)
-            # raw (and any module that skips silently): in check mode with no reason at all; a censored result has
-            # lost its skip_reason too, so it cannot be told from a when: skip (residual)
-            or (bool(task_fields.get("check_mode")) and not any(reasons) and "censored" not in data)
-        )
+        check_unsupported = _is_check_unsupported(data, status == "skipped", task_fields.get("check_mode"))
         if event_type == "item" and not no_log and "_ansible_item_label" in raw:
             loop_var = raw.get("ansible_loop_var") or "item"
             if loop_var in data:

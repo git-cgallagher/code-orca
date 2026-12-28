@@ -435,6 +435,56 @@ def test_raw_script_and_fetch_are_check_unsupported(tmp_path):
     assert when_skipped and not when_skipped[0]["check_unsupported"]  # a when: skip in check mode is not unsupported
 
 
+# Skipped results in check mode as the callback sees them (``_ansible_*`` keys dropped), from ansible-core 2.21.7 and
+# 2.22.1. CI installs only the newest ansible-core the `ansible` extra allows, so the live test above sees one
+# version's shapes; these keep the other's covered.
+CHECK_MODE_SKIPS = [
+    pytest.param({"changed": False}, True, id="raw-and-wait_for_connection-2.21-no-message"),
+    pytest.param({"changed": False, "msg": "Task `raw` did not execute due to check_mode"}, True, id="raw-2.22"),
+    pytest.param(
+        {"changed": False, "msg": "`wait_for_connection` did not execute due to check mode"},
+        True,
+        id="wait_for_connection-2.22",
+    ),
+    pytest.param({"changed": False, "msg": "Check mode is not supported for this task."}, True, id="script"),
+    pytest.param({"changed": False, "msg": "check mode not (yet) supported for this module"}, True, id="fetch"),
+    pytest.param({"changed": False, "msg": "Command would have run if not in check mode"}, True, id="command"),
+    pytest.param(
+        {"changed": False, "msg": "remote module (ping) does not support check mode"}, True, id="module-without-check"
+    ),
+    pytest.param(
+        {"changed": False, "false_condition": False, "skip_reason": "Conditional result was False"},
+        False,
+        id="when-false",
+    ),
+    pytest.param(
+        {"changed": False, "msg": "Verbosity threshold not met.", "skipped_reason": "Verbosity threshold not met."},
+        False,
+        id="debug-verbosity",
+    ),
+    pytest.param({"changed": False, "msg": "/etc/hosts exists, matching creates option"}, False, id="script-creates"),
+    pytest.param(
+        {
+            "censored": "the output has been hidden due to the fact that 'no_log: true' was specified for this result",
+            "changed": False,
+        },
+        False,
+        id="no_log-residual",
+    ),
+]
+
+
+@pytest.mark.parametrize(("data", "expected"), CHECK_MODE_SKIPS)
+def test_check_unsupported_reads_the_skip_shapes_of_2_21_and_2_22(data, expected):
+    pytest.importorskip("ansible.plugins.callback")  # the callback module imports ansible-core at module level
+    from codeorca.ansible_plugins.callback.codeorca_jsonl import _is_check_unsupported
+
+    assert _is_check_unsupported(data, True, True) is expected
+    assert _is_check_unsupported(data, False, True) is False  # only a skipped result can be unsupported
+    if not data.get("msg"):
+        assert _is_check_unsupported(data, True, False) is False  # a silent skip counts in check mode only
+
+
 @requires_ansible
 def test_notify_events_carry_no_task_attribution(tmp_path):
     result, _ = run_edge(tmp_path, "notify")

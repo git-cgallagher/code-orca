@@ -37,6 +37,10 @@
   task under `--dry-run` would not have been listed in `check_unsupported`, so `check_unsupported: fail` would
   not have failed the step. The callback now matches that wording too, and the check is a function,
   `_is_check_unsupported`, unit-tested with the result shapes of both versions.
+- Container image: the base moves from ansible-runtime 1.3.0 to 1.4.3, for Debian security updates. Its builds run
+  `apt-get upgrade` since 1.4.1 (1.4.0 still shipped `apt` 3.0.3, CVE-2026-109518, High), and 1.4.2 and 1.4.3 are
+  rebuilds of the same commit with newer Debian packages. No Python pin moves (ansible-core stays 2.21.5), so the
+  locks in `container/requirements/` are unchanged; the Molecule driver, which code-orca does not use, goes to 0.5.1.
 
 - Phase 4 review fixes: `container/requirements/lock.sh` locks inside the image on the Dockerfile's literal
   `AS pinned-base` line again (it had read `ARG BASE_IMAGE=`, which names the stage since the Dependabot refactor,
